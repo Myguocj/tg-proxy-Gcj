@@ -154,10 +154,9 @@ async function runTgProbe(env, nodes) {
     let processed = 0;
     const result = await probeAll(batch, {
       dcs: TG_DCS, timeoutMs: 3500, concurrency: 3, deadlineMs: deadline,
-      onProgress: (done) => {
-        processed = done;
-        return kvPut(env, K.probe, { ...state, progress: { done: cursorAtStart + done, total: nodes.length } });
-      }
+      // 不在每个节点写 KV：免费版 1000 写/天，逐节点写会超限。
+      // 进度只在批次结束时更新一次（阶梯式），不影响探测结果。
+      onProgress: (done) => { processed = done; }
     });
     const results = { ...(state.results || {}) };
     for (const [id, value] of result) results[id] = value;
@@ -191,10 +190,8 @@ async function runMtProbe(env, nodes) {
     let processed = 0;
     const result = await probeMtAll(batch, {
       timeoutMs: 3000, rounds: 3, concurrency: 3, deadlineMs: deadline,
-      onProgress: (done) => {
-        processed = done;
-        return kvPut(env, K.mtProbe, { ...state, progress: { done: cursorAtStart + done, total: nodes.length } });
-      }
+      // 同上：避免逐节点写 KV 触发免费版写入上限，进度按批次更新。
+      onProgress: (done) => { processed = done; }
     });
     const results = { ...(state.results || {}) };
     for (const [id, value] of result) results[id] = value;
