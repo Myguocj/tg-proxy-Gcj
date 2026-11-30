@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#020617">
+  <title>免费 TG 代理 · 公开节点列表</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/latency.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="glow" aria-hidden="true"></div>
+  <main>
+    <header class="hero">
+      <div class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-4 18-6-5-3 3 1-6L19 5 7 12 2 10Z"/></svg></div>
+      <h1>免费 TG 代理</h1>
+      <p class="live"><span class="dot"></span>实时同步公开代理节点</p>
+    </header>
+    <section class="panel" aria-labelledby="list-title">
+      <div class="panel-heading"><div><h2 id="list-title">国内连接反馈 · 最多 7 个</h2><p>国内用户反馈优先 · 不可用节点隐藏</p></div><span class="status" id="status" role="status">同步中...</span></div>
+      <div class="stats"><div><span>已收录节点</span><strong id="total">--</strong></div><div><span>已过滤条目</span><strong id="rejected">--</strong></div><div><span>本次读取</span><strong id="elapsed">--<small> ms</small></strong></div></div>
+      <div class="toolbar"><label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg><input id="search" type="search" placeholder="搜索 IP、地区或端口" aria-label="搜索节点"></label><select id="filter" aria-label="节点筛选"><option value="domestic">国内反馈可用</option><option value="tested">已测试</option><option value="candidates">待验证候选</option><option value="mttested">MTProto 已测</option><option value="mtpending">MTProto 待测</option></select></div>
+      <button id="pending-feedback" class="refresh feedback-pending" hidden>等待连接反馈 · 填写测试结果</button>
+      <div class="list-caption"><span id="count">正在获取公开列表</span><span id="count-hint">国内反馈延迟优先</span></div>
+      <div id="node-list" class="node-list" aria-live="polite"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+      <div class="panel-footer"><button id="refresh" class="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/></svg><span>拉取最新节点</span></button><div class="features"><span><i class="mini-dot green"></i>定时同步</span><span><i class="mini-dot blue"></i>缓存加速</span><span><i class="mini-dot violet"></i>免费公开</span></div></div>
+      <div class="sync-info" id="sync-info">首次加载中，每 5 分钟自动同步</div>
+    </section>
+    <section id="mtproto-section" class="panel mtproto-panel" aria-labelledby="mtproto-title" hidden>
+      <div class="panel-heading"><div><h2 id="mtproto-title">MTProto 高速节点</h2><p>握手校验通过 · 延迟最低 7 个 · 在 Telegram 中验证</p></div><span class="status" id="mtproto-count">加载中...</span></div>
+      <p class="mtproto-note">以下节点由服务端每 5 分钟做多轮 TCP 握手、取最小 RTT 并按延迟升序展示最快 7 个。完整筛选请切换顶部「MTProto 已测 / 待测」栏；最终可用性以 Telegram 显示为准。</p>
+      <div id="mtproto-list" class="node-list" aria-live="polite"></div>
+      <p class="mtproto-note">节点来源：<a href="https://github.com/ALIILAPRO/MTProtoProxy" target="_blank" rel="noopener noreferrer">ALIILAPRO/MTProtoProxy</a>。运营方可能附带推广频道。</p>
+    </section>
+    <p class="notice">「MTProto 待测」栏收录从公开源抓取的全部 150 个候选节点，为纯自测清单：按入库顺序展示完整 secret，点每个节点的「连接」即可在 Telegram 中手动添加并自测，测完可在反馈中登记延迟。服务端每 5 分钟另做一轮多轮 TCP 握手（取最小 RTT）与反假校验，通过者同步至「MTProto 已测」栏（最多 10 个），也可在待测栏底部一键手动触发服务端测速；服务端测速受链路环境限制，最终可用性以你在 Telegram 里的实测为准。<br>待验证区域的全部节点每 5 分钟由服务端自动实测：用 SOCKS5 依次连接全部 5 个 Telegram 官方 DC，取最快可达 DC 的往返耗时，按延迟升序把可用节点同步至「已测试」栏，每 30 分钟刷新有效性；也可在待验证候选栏底部点击「一键测延迟」立即手动跑一轮，完成后自动跳转「已测试」栏。探测前先用不存在的哨兵主机校验，对任意目标都返回成功的「虚假代理」直接排除；失败或延迟过期的节点自动从「已测试」栏移除。「已测试」栏每条显示逐 DC 明细（SOCKS5，×=不可达）。该值反映服务器到节点的链路，非国内本地延迟，请以 Telegram 显示为准。<br>国内延迟来自用户反馈，反馈有效期为接收后 24 小时；请在国内网络测试后填写 Telegram 显示的延迟，反馈可用的节点始终优先。<br>同一浏览器每个节点保留最新反馈；多人反馈以多数决定可用性，票数相同时采用最新结果，延迟取成功反馈中位数。<br>来源 HTTP 延迟与成功率来自 <a href="https://proxmint.com/free-proxies" target="_blank" rel="noopener noreferrer">Proxmint Free Proxy List</a>，依据 <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a> 授权使用，仅供参考；请谨慎传输敏感信息。</p>
+    <footer class="page-footer">PUBLIC PROXY DIRECTORY<span>Telegram 连接助手</span></footer>
+  </main>
+  <div id="toast" role="status"></div>
+  <dialog id="feedback-dialog" aria-labelledby="feedback-title">
+    <form id="feedback-form">
+      <h2 id="feedback-title">反馈 Telegram 连接结果</h2>
+      <p id="feedback-node"></p>
+      <p class="feedback-help">请确认使用国内网络。返回页面会触发此提示，实际连接结果请以 Telegram 显示为准。</p>
+      <label for="feedback-result">连接结果</label>
+      <select id="feedback-result" required><option value="">请选择</option><option value="success">连接成功</option><option value="failure">连接失败</option></select>
+      <label for="feedback-latency" id="feedback-latency-label" hidden>Telegram 显示的延迟（ms）</label>
+      <input id="feedback-latency" type="number" min="1" max="60000" step="1" inputmode="numeric" placeholder="例如 230" hidden>
+      <p id="feedback-error" role="alert"></p>
+      <div class="feedback-actions"><button type="button" id="feedback-later" class="refresh">稍后反馈</button><button type="submit" id="feedback-submit" class="refresh">提交结果</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

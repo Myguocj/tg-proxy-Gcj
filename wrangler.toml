@@ -1,0 +1,26 @@
+name = "tg-proxy-list"
+main = "worker.js"
+compatibility_date = "2026-11-27"
+compatibility_flags = ["nodejs_compat"]
+
+# 静态资源： Workers Assets 托管 public/，API 路由优先生效
+[assets]
+directory = "./public"
+run_worker_first = ["/api/*"]
+
+# KV：存放节点缓存、探测结果、反馈。部署时创建 namespace 后填入 id
+[[kv_namespaces]]
+binding = "STATE"
+id = "831aa4ed9c3a40ffbb58f5e6eb701fcc"
+
+# 每 5 分钟刷新数据源并重跑探测（对齐原 setInterval ttl）
+[triggers]
+crons = ["*/5 * * * *"]
+
+# 自定义域名（已通过 CF API 绑定，www 未启用）
+[[routes]]
+pattern = "xxyss.eu.cc"
+custom_domain = true
+
+[observability]
+enabled = true
