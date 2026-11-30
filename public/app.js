@@ -123,9 +123,9 @@ function startFeedback(node) {
     attempt.token = result.token;
     savePending();
     if ($('feedback-dialog').open || leftPage && !document.hidden) showFeedback();
-  }).catch(() => {
+  }).catch(error => {
     if (pendingFeedback !== attempt) return;
-    attempt.error = '连接记录保存失败，请刷新页面后重新点击连接';
+    attempt.error = error?.message ? `连接记录保存失败：${error.message}` : '连接记录保存失败，请稍后重试';
     savePending();
     toast(attempt.error);
   });

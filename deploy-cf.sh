@@ -26,15 +26,30 @@ echo "KV namespace: $KV_ID"
 echo "部署目标: https://xxyss.eu.cc/"
 
 # wrangler 偶发 502（CF 边缘抖动），自动重试
+DEPLOYED=0
 for i in 1 2 3 4 5; do
   echo "=== deploy 尝试 $i ==="
   R=$(timeout 150 npx wrangler deploy 2>&1)
   echo "$R" | tail -12
-  if echo "$R" | grep -qiE 'Deployed tg-proxy-list|https://tg-proxy-list'; then
+  if echo "$R" | grep -qiE 'Deployed tg-proxy-list|https://tg-proxy-list|Version ID'; then
     echo "DEPLOY_OK"
-    exit 0
+    DEPLOYED=1
+    break
   fi
   sleep 3
 done
-echo "部署失败，请检查网络或凭证"
-exit 1
+
+if [ "$DEPLOYED" != "1" ]; then
+  echo "部署失败，请检查网络或凭证"
+  exit 1
+fi
+
+# 部署成功后触发一轮后台测速（新版本已生效，kick 端点可用）
+echo "=== 触发部署后测速 ==="
+for i in 1 2 3; do
+  K=$(curl -sS -m 20 -X POST "https://xxyss.eu.cc/api/kick" \
+    -H "Content-Type: application/json" --data '{"secret":"tg-proxy-kick-2026"}' 2>/dev/null)
+  echo "$K" | grep -q '"kicked": *true' && { echo "KICK_OK: $K"; break; }
+  echo "kick 重试 $i: $K"
+  sleep 3
+done

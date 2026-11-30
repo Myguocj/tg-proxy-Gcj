@@ -16,6 +16,8 @@ const TG_BATCH = 20;
 const MT_BATCH = 16;
 const PROBE_BUDGET_MS = 8000;       // 单批探测时间预算，留余量避免被平台掐断
 const PROBE_WATCHDOG_MS = 45 * 1000; // pending 超过此时长视为卡死（平台掐断后快速自愈）
+const KICK_SECRET = 'tg-proxy-kick-2026'; // 部署后触发测速的内部密钥（防外部滥用）
+const KICK_BUDGET_MS = 22000;             // kick 后台连续推进预算（fetch 的 waitUntil 墙钟约 30s）
 
 // KV 键：所有状态从模块变量搬到 KV（Workers 无持久内存）。
 const K = {
@@ -209,6 +211,39 @@ async function runMtProbe(env, nodes) {
   return state;
 }
 
+// 统一推进器：刷新数据源 + 在预算内连续推进多批 TG/MT 探测，尽量跑完整轮。
+// resetFirst=true 时先清空游标开全新一轮（部署后 kick 用），Cron 用 false 连续累积。
+async function advanceRounds(env, budgetMs, resetFirst) {
+  let state;
+  try { state = await refresh(env); }
+  catch { state = await kvGet(env, K.source, null); }
+  if (!state?.nodes?.length) return;
+
+  const fallback = { results: {}, lastAt: 0, cursor: 0, progress: { done: 0, total: 0 }, pending: false, startedAt: 0 };
+  const probe = healthyState(await kvGet(env, K.probe, fallback)) || fallback;
+  const mtNodes = parseMtNodes(MT_DATA).nodes;
+  const mtp = healthyState(await kvGet(env, K.mtProbe, fallback)) || fallback;
+
+  // 部署后 kick：把两栏游标归零，确保跑的是部署后的全新一轮。
+  if (resetFirst) {
+    await kvPut(env, K.probe, freshRound(probe, state.nodes));
+    await kvPut(env, K.mtProbe, freshRound(mtp, mtNodes));
+  }
+  await kvPut(env, K.mtNodes, { nodes: mtNodes });
+
+  const deadline = Date.now() + budgetMs;
+  let g = 0;
+  while (Date.now() < deadline && g++ < 30) {
+    const s = await runTgProbe(env, state.nodes);
+    if (s.cursor >= state.nodes.length || s.pending) break;
+  }
+  g = 0;
+  while (Date.now() < deadline && g++ < 30) {
+    const s = await runMtProbe(env, mtNodes);
+    if (s.cursor >= mtNodes.length || s.pending) break;
+  }
+}
+
 function getMtNodes(mtNodes, probeState) {
   const now = Date.now();
   return mtNodes.map(node => {
@@ -229,6 +264,35 @@ function getMtNodes(mtNodes, probeState) {
 }
 
 // ---------- HTTP ----------
+// ---------- 无状态一次性凭证（HMAC 签名，不写 KV，规避 KV 写入配额）----------
+const ATTEMPT_SECRET = 'tg-proxy-list-attempt-v1';
+function b64urlEncode(bytes) {
+  let str = '';
+  for (const b of bytes) str += String.fromCharCode(b);
+  return btoa(str).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+function b64urlDecode(s) {
+  const norm = s.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(norm + '='.repeat((4 - norm.length % 4) % 4)), c => c.charCodeAt(0));
+}
+async function signAttempt(payload) {
+  const body = b64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(ATTEMPT_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body));
+  return `${body}.${b64urlEncode(new Uint8Array(sig))}`;
+}
+async function verifyAttempt(token, client) {
+  const parts = (token || '').split('.');
+  if (parts.length !== 2) throw new Error('反馈已过期，请重新点击连接');
+  const [body, sig] = parts;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(ATTEMPT_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  const valid = await crypto.subtle.verify('HMAC', key, b64urlDecode(sig), new TextEncoder().encode(body));
+  if (!valid) throw new Error('反馈已过期，请重新点击连接');
+  const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(body)));
+  if (payload.client !== client || Date.now() - payload.createdAt > 1800 * 1000) throw new Error('反馈已过期，请重新点击连接');
+  return payload;
+}
+
 function json(body, status = 200, extra = {}) {
   return new Response(JSON.stringify(body), {
     status,
@@ -314,6 +378,18 @@ export default {
       return resp;
     }
 
+    // 部署后自动触发一轮测速：由部署脚本带密钥调用，开启全新一轮并后台推进。
+    // 只重置游标 + 后台推进，不在前台同步探测（前台探测会触发 CPU 上限 error 1101）。
+    if (path === '/api/kick' && req.method === 'POST') {
+      const input = await readJson(req).catch(() => ({}));
+      if (input.secret !== KICK_SECRET) return json({ error: 'forbidden' }, 403);
+      // 清 /api/nodes 边缘缓存，让下一请求取到本轮初始状态。
+      const cache = caches.default;
+      await cache.delete(new URL('/api/nodes', req.url).toString());
+      ctx.waitUntil(advanceRounds(env, KICK_BUDGET_MS, true));
+      return json({ ok: true, kicked: true, message: '已开启新一轮后台测速' });
+    }
+
     // 手动一键测速已移除：Workers 前台同步探测会触发 CPU 上限（error 1101）。
     // 探测改为每 30 分钟后台 Cron 自动分片推进。
     if (path === '/api/probe' || path === '/api/mtprobe') {
@@ -329,7 +405,7 @@ export default {
         let client = req.headers.get('cookie')?.match(/(?:^|;\s*)tg_client=([a-f0-9-]{36})(?:;|$)/)?.[1];
         if (path === '/api/attempts') {
           client ||= randomUUID();
-          // 在节点源与 MTProto 中查找目标，生成一次性凭证（存 KV，30 分钟过期）。
+          // 在节点源与 MTProto 中查找目标，签发 HMAC 一次性凭证（无状态，不写 KV，规避写入配额）。
           const source = await kvGet(env, K.source, null);
           let node = applyReports(source?.nodes || [], aggregateFeedback(await kvGet(env, K.feedback, []), reports)).find(i => i.id === input.id);
           if (!node) {
@@ -337,13 +413,10 @@ export default {
             if (candidate) node = { id: input.id, link: candidate.link };
           }
           if (!node) throw new Error('节点已更新，请刷新列表');
-          const token = randomUUID();
-          await env.STATE.put(`attempt:${token}`, JSON.stringify({ id: node.id, link: node.link, client, createdAt: Date.now() }), { expirationTtl: 1800 });
+          const token = await signAttempt({ id: node.id, link: node.link, client, createdAt: Date.now() });
           return json({ token }, 200, { 'Set-Cookie': `tg_client=${client}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000` });
         }
-        const attempt = await env.STATE.get(`attempt:${input.token}`, 'json');
-        await env.STATE.delete(`attempt:${input.token}`);
-        if (!attempt || attempt.client !== client || Date.now() - attempt.createdAt > 1800 * 1000) throw new Error('反馈已过期，请重新点击连接');
+        const attempt = await verifyAttempt(input.token, client);
         const available = input.available;
         if (typeof available !== 'boolean' || (available && (!Number.isInteger(input.latencyMs) || input.latencyMs < 1 || input.latencyMs > 60000))) throw new Error('请输入 1 至 60000 的整数延迟（ms）');
         const entries = await kvGet(env, K.feedback, []);
@@ -361,22 +434,9 @@ export default {
     return json({ error: 'Not found' }, 404);
   },
 
-  // Cron: 每 30 分钟刷新数据源，并为 TG / MTProto 各推进一批探测。
-  // Workers 免费版单次调用有 CPU 与墙钟上限，故每次只跑一批，跨多次调度累积成整轮。
+  // Cron: 每 30 分钟自动刷新数据源并推进探测（连续累积，不重置游标）。
+  // Workers 免费版单次调用有 CPU 与墙钟上限，故在预算内推进有限批，跨多次调度累积成整轮。
   async scheduled(event, env, ctx) {
-    ctx.waitUntil((async () => {
-      let state;
-      try { state = await refresh(env); }
-      catch { state = await kvGet(env, K.source, null); }
-      if (!state?.nodes?.length) return;
-
-      // TG 探测推进一批。
-      await runTgProbe(env, state.nodes);
-
-      // MTProto：刷新节点表后推进一批。
-      const mtNodes = parseMtNodes(MT_DATA).nodes;
-      await kvPut(env, K.mtNodes, { nodes: mtNodes });
-      await runMtProbe(env, mtNodes);
-    })());
+    ctx.waitUntil(advanceRounds(env, KICK_BUDGET_MS, false));
   }
 };

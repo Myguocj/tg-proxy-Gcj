@@ -1,0 +1,26 @@
+name = "tg-proxy-list-test"
+main = "worker.js"
+compatibility_date = "2026-11-27"
+compatibility_flags = ["nodejs_compat"]
+
+# 静态资源： Workers Assets 托管 public/，API 路由优先生效
+[assets]
+directory = "./public"
+run_worker_first = ["/api/*"]
+
+# 临时测试 KV（新账户）
+[[kv_namespaces]]
+binding = "STATE"
+id = "02fd6fa3a4bf45c9896ff016982a16b5"
+
+# 每 30 分钟后台自动刷新数据源并分片推进探测
+[triggers]
+crons = ["*/30 * * * *"]
+
+# 临时测试域名
+[[routes]]
+pattern = "tgproxy.gcjnas.dpdns.org"
+custom_domain = true
+
+[observability]
+enabled = true

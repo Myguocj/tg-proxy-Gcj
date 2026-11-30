@@ -10,8 +10,10 @@ export const TG_DCS = [
 ];
 export const DEFAULT_DC = TG_DCS[1];
 export const PROBE_TTL = 30 * 60 * 1000;
-// 哨兵：合法 DNS 语法但必然不存在的主机。真代理会拒绝，假代理会回成功。
-const SENTINEL = 'this-host-does-not-exist.invalid';
+// 哨兵： TEST-NET-1 保留地址，任何网络都不可路由到。真 SOCKS5 会连接失败，
+// 假代理（对任意目标都回 CONNECT 成功）会回成功。用 IP 而非域名，避免代理侧
+// DNS 泛解析/通配符把不存在的域名解析到真实 IP，导致真代理被误判为假。
+const SENTINEL = '192.0.2.1';
 
 export function parseDc(value) {
   if (!value || typeof value !== 'string') return DEFAULT_DC;
@@ -118,20 +120,12 @@ export function probeTg(node, dc = DEFAULT_DC, timeoutMs = 5000) {
   return socksConnect(node, dc.host, dc.port || 443, timeoutMs).then(r => ({ ...r, dc: `${dc.host}:${dc.port || 443}`, protocol: 'socks5' }));
 }
 
-// 新标准：先做哨兵反假检测，再对所有 DC 做 SOCKS5 探测，取最快可达。
+// 标准：以「能否真正 SOCKS5 CONNECT 到 TG 官方 DC」为可用性唯一依据。
+// 哨兵仅作辅助反假，且只在 DC 全失败时才启用：真代理连 TG DC 成功即判可用，
+// 即便它对哨兵也回成功（DNS 泛解析/透明转发等情况在 TG 客户端可能照样可用）。
 export async function probeNode(node, options = {}) {
   const { dcs = TG_DCS, timeoutMs = 5000, now = Date.now() } = options;
   const checkedAt = new Date(now).toISOString();
-
-  // 哨兵：真 SOCKS5 代理解析不到该域名会拒绝（reply≠0）；假代理会对任何目标回 0。
-  const sentinel = await socksConnect(node, SENTINEL, 443, timeoutMs);
-  if (sentinel.ok) {
-    return {
-      ok: false, latencyMs: null, dc: null, protocol: 'socks5', fake: true,
-      checkedAt, attempts: [{ dc: `${SENTINEL}:443`, protocol: 'socks5', ok: true, latencyMs: sentinel.latencyMs, error: 'sentinel-accepted' }],
-      error: 'suspected-fake-proxy'
-    };
-  }
 
   const attempts = [];
   const tasks = dcs.map(dc => socksConnect(node, dc.host, 443, timeoutMs).then(result => {
@@ -141,15 +135,26 @@ export async function probeNode(node, options = {}) {
 
   const ok = attempts.filter(item => item.ok).sort((a, b) => a.latencyMs - b.latencyMs);
   const best = ok[0];
+  if (best) {
+    return {
+      ok: true, latencyMs: best.latencyMs, dc: best.dc, protocol: 'socks5',
+      fake: false, checkedAt, attempts, error: null
+    };
+  }
+
+  // DC 全失败：用不可路由 IP 哨兵区分「万能成功型假代理」与「真不可达」。
+  const sentinel = await socksConnect(node, SENTINEL, 443, timeoutMs);
+  if (sentinel.ok) {
+    return {
+      ok: false, latencyMs: null, dc: null, protocol: 'socks5', fake: true,
+      checkedAt,
+      attempts: [...attempts, { dc: `${SENTINEL}:443`, protocol: 'socks5', ok: true, latencyMs: sentinel.latencyMs, error: 'sentinel-accepted' }],
+      error: 'suspected-fake-proxy'
+    };
+  }
   return {
-    ok: Boolean(best),
-    latencyMs: best?.latencyMs ?? null,
-    dc: best?.dc ?? null,
-    protocol: 'socks5',
-    fake: false,
-    checkedAt,
-    attempts,
-    error: best ? null : attempts[0]?.error || 'unreachable'
+    ok: false, latencyMs: null, dc: null, protocol: 'socks5', fake: false,
+    checkedAt, attempts, error: attempts[0]?.error || 'unreachable'
   };
 }
 
