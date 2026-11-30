@@ -7,9 +7,9 @@ import { randomUUID } from 'node:crypto';
 import { MT_DATA } from './mt-data.js';
 import { FEATURED_DATA } from './featured-data.js';
 
-const ttl = 5 * 60 * 1000;
+const ttl = 35 * 60 * 1000;        // 数据源有效期，与 Cron 30 分钟周期对齐（留 5 分钟抖动余量）
+const API_CACHE_TTL = 60;          // /api/nodes 边缘缓存秒数：命中直接返回，省掉 KV 读取与全量重算
 const PROBE_TTL = 60 * 60 * 1000; // 30 分钟周期 + 分片累积，结果有效期放宽到 60 分钟
-const MAX_SUBREQ = 45;
 // Workers 后台任务有 wall-clock 上限，全量探测一次跑不完会被掐断并卡死 pending。
 // 改为分片游标：每次调用只探测一批，结果累积到 KV，多批凑成一整轮。
 const TG_BATCH = 20;
@@ -272,30 +272,49 @@ export default {
     if (!sameOrigin(req, env)) return json({ error: '请通过本站操作' }, 403);
 
     if (path === '/api/nodes' && (req.method === 'GET' || req.method === 'HEAD')) {
-      let source = await kvGet(env, K.source, null);
-      if (!source || Date.now() - source.fetchedAt > ttl) {
-        try { source = await refresh(env); }
-        catch { if (!source) return json({ error: '公开节点源暂时无法访问，请稍后重试。' }, 503); }
+      // 边缘缓存：同一节点 60 秒内所有请求共享，省掉 KV 读取与全量重算（TTFB 从 ~1s 降到边缘命中）。
+      const cache = caches.default;
+      const cacheReq = new Request(new URL('/api/nodes', req.url).toString(), { method: 'GET' });
+      const hit = await cache.match(cacheReq);
+      if (hit) return hit;
+
+      // 5 次 KV 并行读取，避免串行叠加延迟。
+      const [source0, fb, probe, mtProbe, mtState] = await Promise.all([
+        kvGet(env, K.source, null),
+        kvGet(env, K.feedback, []),
+        kvGet(env, K.probe, { results: {}, lastAt: 0, pending: false, progress: { done: 0, total: 0 } }),
+        kvGet(env, K.mtProbe, { results: {}, lastAt: 0, pending: false, progress: { done: 0, total: 0 } }),
+        kvGet(env, K.mtNodes, null)
+      ]);
+      let source = source0;
+      const stale = !source || Date.now() - source.fetchedAt > ttl;
+      if (stale) {
+        if (!source) {
+          // 冷启动无任何数据，必须同步拉一次。
+          try { source = await refresh(env); }
+          catch { return json({ error: '公开节点源暂时无法访问，请稍后重试。' }, 503); }
+        } else {
+          // 有旧数据：后台刷新且不阻塞响应；刷新完成后清缓存让下一请求取到新数据。
+          ctx.waitUntil(refresh(env).then(() => cache.delete(cacheReq)).catch(() => {}));
+        }
       }
-      const fb = await kvGet(env, K.feedback, []);
       const allReports = () => aggregateFeedback(fb, reports);
-      const probe = await kvGet(env, K.probe, { results: {}, lastAt: 0, pending: false });
-      const mtProbe = await kvGet(env, K.mtProbe, { results: {}, lastAt: 0, pending: false });
-      const mtState = await kvGet(env, K.mtNodes, null);
       const mtNodes = mtState?.nodes?.length ? mtState.nodes : parseMtNodes(MT_DATA).nodes;
       const nodes = applyProbes(applyReports(rankNodes(source.nodes), allReports()), new Map(Object.entries(probe.results || {})));
-      return json({
+      const resp = json({
         ...source, nodes,
         mtNodes: getMtNodes(mtNodes, mtProbe),
         domesticAvailable: nodes.filter(n => n.domesticStatus === 'reported-available').length,
         domesticUnavailable: nodes.filter(n => n.domesticStatus === 'reported-unavailable').length,
-        stale: Date.now() - source.fetchedAt > ttl,
-        refreshing: false,
+        stale,
+        refreshing: stale,
         sourceError: source.sources?.some(s => !s.ok) || false,
         probeDcs: TG_DCS.map(dc => dc.name),
         probeLastAt: probe.lastAt || 0, probing: Boolean(probe.pending), probeProgress: probe.progress || { done: 0, total: 0 }, probeRoundDone: Boolean(probe.roundDone), probeCursor: probe.cursor || 0,
         mtLastAt: mtProbe.lastAt || 0, mtProbing: Boolean(mtProbe.pending), mtProgress: mtProbe.progress || { done: 0, total: 0 }, mtRoundDone: Boolean(mtProbe.roundDone), mtCursor: mtProbe.cursor || 0
-      });
+      }, 200, { 'Cache-Control': `public, s-maxage=${API_CACHE_TTL}, stale-while-revalidate=300` });
+      ctx.waitUntil(cache.put(cacheReq, resp.clone()));
+      return resp;
     }
 
     // 手动一键测速已移除：Workers 前台同步探测会触发 CPU 上限（error 1101）。

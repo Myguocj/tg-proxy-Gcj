@@ -265,7 +265,8 @@ async function load(followUp = false) {
   $('status').classList.remove('error');
   const start = performance.now();
   try {
-    const response = await fetch('/api/nodes', { signal: AbortSignal.timeout(10000), cache: 'no-store' });
+    // 走边缘 60 秒缓存：多数请求由 CF 边缘或 Worker Cache 直接返回，大幅降低 TTFB。
+    const response = await fetch('/api/nodes', { signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error('数据源暂时无法访问');
     const result = await response.json();
     if (!Array.isArray(result.nodes)) throw new Error('数据格式异常');

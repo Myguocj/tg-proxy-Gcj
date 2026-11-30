@@ -1,0 +1,15 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/app.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=86400
+
+/style.css
+  Cache-Control: public, max-age=300, stale-while-revalidate=86400
+
+/latency.css
+  Cache-Control: public, max-age=300, stale-while-revalidate=86400
