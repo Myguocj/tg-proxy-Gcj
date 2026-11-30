@@ -155,19 +155,27 @@ export async function probeNode(node, options = {}) {
 
 // 并发受限地批量探测，结果按 node.id 索引。
 export async function probeAll(nodes, options = {}) {
-  const { concurrency = 10, now = Date.now(), onProgress } = options;
+  const { concurrency = 10, now = Date.now(), onProgress, deadlineMs = Infinity } = options;
   const results = new Map();
   const total = nodes.length;
   let cursor = 0;
   let done = 0;
   if (typeof onProgress === 'function') onProgress(done, total);
 
+  // 节点级硬超时：单节点最坏要连 6 次（哨兵+5DC），必须封顶，否则拖垮整批。
+  const nodeTimeoutMs = Math.max(1000, Math.min(options.timeoutMs || 5000, 6000));
+  async function probeOne(node) {
+    let timer;
+    const guard = new Promise(resolve => { timer = setTimeout(() => resolve({ ok: false, latencyMs: null, checkedAt: new Date().toISOString(), error: 'node-timeout', attempts: [], fake: false }), nodeTimeoutMs); });
+    try { return await Promise.race([probeNode(node, options), guard]); }
+    finally { clearTimeout(timer); }
+  }
   async function worker() {
-    while (cursor < nodes.length) {
+    while (cursor < nodes.length && Date.now() < deadlineMs) {
       const node = nodes[cursor++];
       let result;
       try {
-        result = await probeNode(node, options);
+        result = await probeOne(node);
       } catch (error) {
         result = { ok: false, latencyMs: null, checkedAt: new Date(now).toISOString(), error: error.message, attempts: [], fake: false };
       }

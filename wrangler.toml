@@ -13,9 +13,9 @@ run_worker_first = ["/api/*"]
 binding = "STATE"
 id = "831aa4ed9c3a40ffbb58f5e6eb701fcc"
 
-# 每 5 分钟刷新数据源并重跑探测（对齐原 setInterval ttl）
+# 每 30 分钟后台自动刷新数据源并分片推进探测（Workers CPU/墙钟有限，避免频繁触发）
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["*/30 * * * *"]
 
 # 自定义域名（已通过 CF API 绑定，www 未启用）
 [[routes]]

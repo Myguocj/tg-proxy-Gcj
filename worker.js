@@ -8,8 +8,14 @@ import { MT_DATA } from './mt-data.js';
 import { FEATURED_DATA } from './featured-data.js';
 
 const ttl = 5 * 60 * 1000;
-const PROBE_TTL = 30 * 60 * 1000;
+const PROBE_TTL = 60 * 60 * 1000; // 30 分钟周期 + 分片累积，结果有效期放宽到 60 分钟
 const MAX_SUBREQ = 45;
+// Workers 后台任务有 wall-clock 上限，全量探测一次跑不完会被掐断并卡死 pending。
+// 改为分片游标：每次调用只探测一批，结果累积到 KV，多批凑成一整轮。
+const TG_BATCH = 20;
+const MT_BATCH = 16;
+const PROBE_BUDGET_MS = 8000;       // 单批探测时间预算，留余量避免被平台掐断
+const PROBE_WATCHDOG_MS = 45 * 1000; // pending 超过此时长视为卡死（平台掐断后快速自愈）
 
 // KV 键：所有状态从模块变量搬到 KV（Workers 无持久内存）。
 const K = {
@@ -104,43 +110,104 @@ async function refresh(env) {
   return state;
 }
 
-// ---------- 探测（结果与进度写 KV）----------
+// ---------- 探测（分片游标 + 看门狗，结果与进度写 KV）----------
+// 平台会在后台任务超时后掐断进程，导致 pending 永久卡 true。
+// 用 startedAt 看门狗：任何一轮超过 PROBE_WATCHDOG_MS 未完成即判定为僵尸并重置。
+function healthyState(state) {
+  const now = Date.now();
+  const startedAt = state.startedAt || 0;
+  // 旧版僵尸：pending=true 但没有 startedAt（旧代码写入），直接判死。
+  if (state.pending && !startedAt) {
+    return { ...state, pending: false, startedAt: 0, cursor: 0, results: {}, progress: { done: 0, total: 0, stalled: true } };
+  }
+  if (state.pending && startedAt && now - startedAt > PROBE_WATCHDOG_MS) {
+    return { ...state, pending: false, startedAt: 0, cursor: 0, results: {}, progress: { done: 0, total: 0, stalled: true } };
+  }
+  return state;
+}
+
+// 单轮完成标志：游标走完，或本轮已累积足够结果。
+function roundComplete(state, nodes) {
+  return state.cursor >= nodes.length || Object.keys(state.results || {}).length >= nodes.length;
+}
+
+// 游标走完后开启新一轮：清空本轮结果重新累计，避免旧结果让 roundComplete 恒真。
+function freshRound(state, nodes) {
+  return { ...state, cursor: 0, results: {}, progress: { done: 0, total: nodes.length }, startedAt: 0, pending: false };
+}
+
 async function runTgProbe(env, nodes) {
-  let state = await kvGet(env, K.probe, { results: {}, lastAt: 0, progress: { done: 0, total: 0 }, pending: false });
+  let state = healthyState(await kvGet(env, K.probe, { results: {}, lastAt: 0, cursor: 0, progress: { done: 0, total: 0 }, pending: false, startedAt: 0 }));
   if (state.pending) return state;
-  state = { ...state, pending: true, progress: { done: 0, total: nodes.length } };
+
+  // 上一轮已完成 → 开新一轮；节点数变化也重置。
+  if (state.cursor >= nodes.length || state.cursor > nodes.length) state = freshRound(state, nodes);
+
+  const batch = nodes.slice(state.cursor, state.cursor + TG_BATCH);
+  if (!batch.length) return state;
+
+  const cursorAtStart = state.cursor;
+  state = { ...state, pending: true, startedAt: Date.now(), progress: { done: cursorAtStart, total: nodes.length } };
   await kvPut(env, K.probe, state);
   try {
-    const result = await probeAll(nodes, {
-      dcs: TG_DCS, timeoutMs: 4000, concurrency: 3,
-      onProgress: (done, total) => kvPut(env, K.probe, { ...state, pending: true, progress: { done, total } })
+    const deadline = Date.now() + PROBE_BUDGET_MS;
+    let processed = 0;
+    const result = await probeAll(batch, {
+      dcs: TG_DCS, timeoutMs: 3500, concurrency: 3, deadlineMs: deadline,
+      onProgress: (done) => {
+        processed = done;
+        return kvPut(env, K.probe, { ...state, progress: { done: cursorAtStart + done, total: nodes.length } });
+      }
     });
-    const results = {};
+    const results = { ...(state.results || {}) };
     for (const [id, value] of result) results[id] = value;
-    state = { results, lastAt: Date.now(), progress: { done: nodes.length, total: nodes.length }, pending: false };
+    const cursor = cursorAtStart + Math.max(processed, result.size);
+    const complete = cursor >= nodes.length;
+    state = {
+      results, cursor, lastAt: complete ? Date.now() : (state.lastAt || 0),
+      lastBatchAt: Date.now(), roundDone: complete,
+      progress: { done: cursor, total: nodes.length }, pending: false, startedAt: 0
+    };
     await kvPut(env, K.probe, state);
   } catch {
-    await kvPut(env, K.probe, { ...state, pending: false });
+    await kvPut(env, K.probe, { ...state, pending: false, startedAt: 0 });
   }
   return state;
 }
 
 async function runMtProbe(env, nodes) {
-  let state = await kvGet(env, K.mtProbe, { results: {}, lastAt: 0, progress: { done: 0, total: 0 }, pending: false });
+  let state = healthyState(await kvGet(env, K.mtProbe, { results: {}, lastAt: 0, cursor: 0, progress: { done: 0, total: 0 }, pending: false, startedAt: 0 }));
   if (state.pending) return state;
-  state = { ...state, pending: true, progress: { done: 0, total: nodes.length } };
+  if (state.cursor >= nodes.length || state.cursor > nodes.length) state = freshRound(state, nodes);
+
+  const batch = nodes.slice(state.cursor, state.cursor + MT_BATCH);
+  if (!batch.length) return state;
+
+  const cursorAtStart = state.cursor;
+  state = { ...state, pending: true, startedAt: Date.now(), progress: { done: cursorAtStart, total: nodes.length } };
   await kvPut(env, K.mtProbe, state);
   try {
-    const result = await probeMtAll(nodes, {
-      timeoutMs: 4000, rounds: 3, concurrency: 3,
-      onProgress: (done, total) => kvPut(env, K.mtProbe, { ...state, pending: true, progress: { done, total } })
+    const deadline = Date.now() + PROBE_BUDGET_MS;
+    let processed = 0;
+    const result = await probeMtAll(batch, {
+      timeoutMs: 3000, rounds: 3, concurrency: 3, deadlineMs: deadline,
+      onProgress: (done) => {
+        processed = done;
+        return kvPut(env, K.mtProbe, { ...state, progress: { done: cursorAtStart + done, total: nodes.length } });
+      }
     });
-    const results = {};
+    const results = { ...(state.results || {}) };
     for (const [id, value] of result) results[id] = value;
-    state = { results, lastAt: Date.now(), progress: { done: nodes.length, total: nodes.length }, pending: false };
+    const cursor = cursorAtStart + Math.max(processed, result.size);
+    const complete = cursor >= nodes.length;
+    state = {
+      results, cursor, lastAt: complete ? Date.now() : (state.lastAt || 0),
+      lastBatchAt: Date.now(), roundDone: complete,
+      progress: { done: cursor, total: nodes.length }, pending: false, startedAt: 0
+    };
     await kvPut(env, K.mtProbe, state);
   } catch {
-    await kvPut(env, K.mtProbe, { ...state, pending: false });
+    await kvPut(env, K.mtProbe, { ...state, pending: false, startedAt: 0 });
   }
   return state;
 }
@@ -226,28 +293,16 @@ export default {
         refreshing: false,
         sourceError: source.sources?.some(s => !s.ok) || false,
         probeDcs: TG_DCS.map(dc => dc.name),
-        probeLastAt: probe.lastAt || 0, probing: Boolean(probe.pending), probeProgress: probe.progress || { done: 0, total: 0 },
-        mtLastAt: mtProbe.lastAt || 0, mtProbing: Boolean(mtProbe.pending), mtProgress: mtProbe.progress || { done: 0, total: 0 }
+        probeLastAt: probe.lastAt || 0, probing: Boolean(probe.pending), probeProgress: probe.progress || { done: 0, total: 0 }, probeRoundDone: Boolean(probe.roundDone), probeCursor: probe.cursor || 0,
+        mtLastAt: mtProbe.lastAt || 0, mtProbing: Boolean(mtProbe.pending), mtProgress: mtProbe.progress || { done: 0, total: 0 }, mtRoundDone: Boolean(mtProbe.roundDone), mtCursor: mtProbe.cursor || 0
       });
     }
 
-    if (path === '/api/probe' && req.method === 'POST') {
-      const source = await kvGet(env, K.source, null);
-      const probe = await kvGet(env, K.probe, { pending: false, progress: { done: 0, total: 0 } });
-      if (!source?.nodes?.length) return json({ error: '节点列表尚未就绪，请稍后重试' }, 503);
-      const started = !probe.pending;
-      if (!probe.pending) ctx.waitUntil(runTgProbe(env, source.nodes));
-      return json({ ok: true, started, probing: true, progress: { done: 0, total: source.nodes.length } });
-    }
-
-    if (path === '/api/mtprobe' && req.method === 'POST') {
-      const mtState = await kvGet(env, K.mtNodes, null);
-      const mtNodes = mtState?.nodes?.length ? mtState.nodes : parseMtNodes(MT_DATA).nodes;
-      const probe = await kvGet(env, K.mtProbe, { pending: false });
-      if (!mtNodes.length) return json({ error: 'MTProto 节点尚未就绪，请稍后重试' }, 503);
-      const started = !probe.pending;
-      if (!probe.pending) ctx.waitUntil(runMtProbe(env, mtNodes));
-      return json({ ok: true, started, probing: true, progress: { done: 0, total: mtNodes.length } });
+    // 手动一键测速已移除：Workers 前台同步探测会触发 CPU 上限（error 1101）。
+    // 探测改为每 30 分钟后台 Cron 自动分片推进。
+    if (path === '/api/probe' || path === '/api/mtprobe') {
+      if (req.method !== 'POST') return json({ error: '需要 POST' }, 405);
+      return json({ ok: false, auto: true, message: '测速已改为后台每 30 分钟自动运行，请查看最新结果' });
     }
 
     if (path === '/api/attempts' || path === '/api/feedback') {
@@ -290,14 +345,19 @@ export default {
     return json({ error: 'Not found' }, 404);
   },
 
-  // Cron: 每 5 分钟刷新数据源并重跑两轮探测。串行避免超出并发上限。
+  // Cron: 每 30 分钟刷新数据源，并为 TG / MTProto 各推进一批探测。
+  // Workers 免费版单次调用有 CPU 与墙钟上限，故每次只跑一批，跨多次调度累积成整轮。
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       let state;
       try { state = await refresh(env); }
       catch { state = await kvGet(env, K.source, null); }
       if (!state?.nodes?.length) return;
+
+      // TG 探测推进一批。
       await runTgProbe(env, state.nodes);
+
+      // MTProto：刷新节点表后推进一批。
       const mtNodes = parseMtNodes(MT_DATA).nodes;
       await kvPut(env, K.mtNodes, { nodes: mtNodes });
       await runMtProbe(env, mtNodes);

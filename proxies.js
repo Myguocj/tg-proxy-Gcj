@@ -60,7 +60,7 @@ export function rankNodes(nodes, now = Date.now()) {
   return [...unique.values()].sort((a, b) => (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity) || (b.uptimePct ?? -1) - (a.uptimePct ?? -1) || a.id.localeCompare(b.id));
 }
 
-const probeTtl = 30 * 60 * 1000;
+const probeTtl = 60 * 60 * 1000;
 
 // 合并 TG DC 实测结果并按"国内反馈优先 → TG 实测延迟 → 来源延迟"排序。
 export function applyProbes(nodes, probes, now = Date.now()) {

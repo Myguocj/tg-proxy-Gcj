@@ -137,16 +137,24 @@ export function parseMtNodes(payload) {
 }
 
 export async function probeMtAll(nodes, options = {}) {
-  const { concurrency = 15, onProgress } = options;
+  const { concurrency = 15, onProgress, deadlineMs = Infinity } = options;
   const results = new Map();
   const total = nodes.length;
   let cursor = 0, done = 0;
   if (typeof onProgress === 'function') onProgress(done, total);
+  // 节点级硬超时封顶，避免单个节点拖垮整批。
+  const nodeTimeoutMs = Math.max(1000, Math.min((options.timeoutMs || 3000) * (options.rounds || 3) + 1500, 8000));
+  async function probeOne(node) {
+    let timer;
+    const guard = new Promise(resolve => { timer = setTimeout(() => resolve({ ok: false, fake: false, latencyMs: null, checkedAt: new Date().toISOString(), error: 'node-timeout', sentinelRejected: false }), nodeTimeoutMs); });
+    try { return await Promise.race([probeMtNode(node, options), guard]); }
+    finally { clearTimeout(timer); }
+  }
   async function worker() {
-    while (cursor < nodes.length) {
+    while (cursor < nodes.length && Date.now() < deadlineMs) {
       const node = nodes[cursor++];
       let result;
-      try { result = await probeMtNode(node, options); }
+      try { result = await probeOne(node); }
       catch (error) { result = { ok: false, fake: false, latencyMs: null, checkedAt: new Date().toISOString(), error: error.message, sentinelRejected: false }; }
       results.set(node.id, result);
       done++;

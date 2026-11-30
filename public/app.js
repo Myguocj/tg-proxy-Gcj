@@ -22,93 +22,6 @@ async function post(path, body) {
   return result;
 }
 
-let probePolling = false;
-
-function updateProbeButton(progress = data?.probeProgress) {
-  const btn = $('probe-now');
-  if (!btn) return;
-  const span = btn.querySelector('span');
-  btn.disabled = probePolling;
-  const done = progress?.done || 0, total = progress?.total || 0;
-  span.textContent = probePolling ? total ? `测速中 ${done}/${total}` : '测速中...' : '一键测延迟';
-  btn.title = probePolling ? '正在用 SOCKS5 连接全部 Telegram 官方 DC 实测' : '立即对全部候选节点跑一轮 TG DC 实测';
-}
-
-async function manualProbe() {
-  if (probePolling) return;
-  probePolling = true;
-  updateProbeButton();
-  try {
-    const response = await fetch('/api/probe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(10000) });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || '测速触发失败，请稍后重试');
-    const deadline = Date.now() + 6 * 60 * 1000;
-    while (Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      let status;
-      try {
-        const check = await fetch('/api/nodes', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
-        status = await check.json();
-      } catch { continue; }
-      if (status.probing) { updateProbeButton(status.probeProgress); continue; }
-      if (status.probeLastAt && status.probeLastAt > (data?.probeLastAt || 0) || result.started === false && status.probeLastAt) break;
-      if (!status.probing) break;
-    }
-    await load();
-    if ($('filter').value === 'candidates') { $('filter').value = 'tested'; render(); }
-    const ok = data.nodes.filter(node => node.tgProbeOk && Number.isFinite(node.tgLatencyMs)).length;
-    toast(`测速完成，${ok} 个可用节点已同步至「已测试」栏`);
-  } catch (error) {
-    toast(error.message || '测速失败，请稍后重试');
-  } finally {
-    probePolling = false;
-    updateProbeButton();
-  }
-}
-
-let mtProbePolling = false;
-
-function updateMtProbeButton(progress = data?.mtProgress) {
-  const btn = $('mt-probe-now');
-  if (!btn) return;
-  const span = btn.querySelector('span');
-  btn.disabled = mtProbePolling;
-  const done = progress?.done || 0, total = progress?.total || 0;
-  span.textContent = mtProbePolling ? total ? `测速中 ${done}/${total}` : '测速中...' : '一键测 MTProto';
-  btn.title = mtProbePolling ? '正在多轮握手测速（取最小 RTT 并反假）' : '立即对全部 MTProto 节点跑一轮多轮握手测速';
-}
-
-async function manualMtProbe() {
-  if (mtProbePolling) return;
-  mtProbePolling = true;
-  updateMtProbeButton();
-  try {
-    const response = await fetch('/api/mtprobe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(10000) });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || '测速触发失败，请稍后重试');
-    const deadline = Date.now() + 6 * 60 * 1000;
-    while (Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      let status;
-      try {
-        const check = await fetch('/api/nodes', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
-        status = await check.json();
-      } catch { continue; }
-      if (status.mtProbing) { updateMtProbeButton(status.mtProgress); continue; }
-      if (status.mtLastAt && status.mtLastAt > (data?.mtLastAt || 0) || result.started === false && status.mtLastAt) break;
-      if (!status.mtProbing) break;
-    }
-    await load();
-    const ok = (data.mtNodes || []).filter(node => node.mtProbeOk && Number.isFinite(node.mtLatencyMs)).length;
-    toast(`MTProto 校验完成，${ok} 个通过反假校验的节点已同步至「MTProto 已测」栏`);
-  } catch (error) {
-    toast(error.message || '测速失败，请稍后重试');
-  } finally {
-    mtProbePolling = false;
-    updateMtProbeButton();
-  }
-}
-
 function renderMtNodeRow(node, index, selfTest = false) {
   const row = document.createElement('article');
   row.className = 'node';
@@ -178,23 +91,23 @@ function renderMt(filter) {
   const countLabel = filter === 'mttested' ? 'MTProto 已测' : 'MTProto 待测';
   $('count').textContent = `${countLabel} ${nodes.length} / ${matched.length}`;
   $('count-hint').textContent = filter === 'mttested' ? '校验可达 · 多轮最小 RTT 升序 · 最多 10 个' : '全部节点 · 按入库顺序 · 点「连接」在 Telegram 中自测';
+  $('list-title').textContent = filter === 'mttested' ? 'MTProto 已测 · 最多 10 个' : 'MTProto 待测 · 全部节点';
+  document.querySelector('.panel-heading p').textContent = filter === 'mttested' ? '握手校验通过 · 多轮最小 RTT 升序' : '点「连接」在 Telegram 中自测 · 后台每 30 分钟自动测速';
   if (!nodes.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.textContent = filter === 'mttested' ? '暂无通过校验的 MTProto 节点，可切换「MTProto 待测」一键测速。' : '暂无 MTProto 候选节点。';
+    empty.textContent = filter === 'mttested' ? '暂无通过校验的 MTProto 节点，后台每 30 分钟自动测速，请稍后查看。' : '暂无 MTProto 候选节点。';
     list.append(empty);
   }
   for (const [index, node] of nodes.entries()) list.append(renderMtNodeRow(node, index, selfTest));
   if (filter === 'mtpending') {
     const bar = document.createElement('div');
     bar.className = 'probe-bar';
-    bar.innerHTML = '<button id="mt-probe-now" class="refresh probe-btn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="4"/></svg><span>一键测 MTProto</span></button><p class="probe-hint">自动按钮：服务端跑一轮多轮握手测速（取最小 RTT，含反假），通过者同步至「MTProto 已测」栏。你也可直接点每个节点的「连接」在 Telegram 中手动验证</p>';
+    bar.innerHTML = '<p class="probe-hint">服务端每 30 分钟自动后台测速一轮（多轮握手取最小 RTT，含反假），通过者同步至「MTProto 已测」栏。你也可直接点每个节点的「连接」在 Telegram 中手动验证。</p>';
     list.append(bar);
-    $('mt-probe-now').addEventListener('click', manualMtProbe);
-    updateMtProbeButton();
   }
   const okCount = tested.length;
-  $('sync-info').textContent = selfTest ? `待测清单 ${all.length} 个节点 · 请点「连接」在 Telegram 中自测 · 测完可在反馈中登记延迟` : `MTProto 节点 ${all.length} 个 · 校验通过 ${okCount} 个 · 疑似虚假 ${fakeCount} 个${data.mtLastAt ? ` · 最近探测 ${new Date(data.mtLastAt).toLocaleString('zh-CN')}` : ''} · 每 5 分钟自动实测`;
+  $('sync-info').textContent = selfTest ? `待测清单 ${all.length} 个节点 · 请点「连接」在 Telegram 中自测 · 测完可在反馈中登记延迟` : `MTProto 节点 ${all.length} 个 · 校验通过 ${okCount} 个 · 疑似虚假 ${fakeCount} 个${data.mtLastAt ? ` · 最近探测 ${new Date(data.mtLastAt).toLocaleString('zh-CN')}` : ''} · 每 30 分钟后台自动实测`;
 }
 
 function startFeedback(node) {
@@ -253,7 +166,7 @@ function render() {
   if (filter === 'mttested' || filter === 'mtpending') { renderMt(filter); return; }
   const search = $('search').value.trim().toLowerCase();
   const latency = node => Number.isFinite(node.latencyMs) && node.checkedAt && Date.now() - Date.parse(node.checkedAt) <= 6 * 60 * 60 * 1000 ? node.latencyMs : Infinity;
-  const tgLatency = node => Number.isFinite(node.tgLatencyMs) && node.tgLatencyMs > 0 && node.tgCheckedAt && Date.now() - Date.parse(node.tgCheckedAt) <= 30 * 60 * 1000 ? node.tgLatencyMs : Infinity;
+  const tgLatency = node => Number.isFinite(node.tgLatencyMs) && node.tgLatencyMs > 0 && node.tgCheckedAt && Date.now() - Date.parse(node.tgCheckedAt) <= 60 * 60 * 1000 ? node.tgLatencyMs : Infinity;
   const measured = node => tgLatency(node) < Infinity ? tgLatency(node) : latency(node) < Infinity ? latency(node) + 100000 : Infinity;
   const reported = node => node.domesticStatus === 'reported-available' && Date.now() - Date.parse(node.reportReceivedAt) <= 24 * 60 * 60 * 1000;
   const unavailable = node => node.domesticStatus === 'reported-unavailable' && Date.now() - Date.parse(node.reportReceivedAt) <= 24 * 60 * 60 * 1000;
@@ -268,7 +181,9 @@ function render() {
   $('rejected').textContent = data.rejected;
   const countLabel = { domestic: '国内 TG 用户实测', tested: '已测试节点', candidates: '待验证候选' }[filter];
   $('count').textContent = `${countLabel} ${nodes.length} / ${matched.length}`;
-  $('count-hint').textContent = filter === 'tested' ? '延迟最低 10 个 · 5 分钟自动更新' : filter === 'domestic' ? '国内反馈延迟优先' : filter === 'candidates' ? '待验证 · TG DC 实测升序' : '节点列表';
+  $('count-hint').textContent = filter === 'tested' ? '延迟最低 10 个 · 30 分钟自动更新' : filter === 'domestic' ? '国内反馈延迟优先' : filter === 'candidates' ? '待验证 · TG DC 实测升序' : '节点列表';
+  const heading = { tested: ['已测试节点 · 最多 10 个', 'TG 官方 DC 实测可用 · 按延迟升序'], domestic: ['国内连接反馈 · 最多 7 个', '国内用户反馈优先 · 不可用节点隐藏'], candidates: ['待验证候选节点', '每 30 分钟后台自动实测'] }[filter];
+  if (heading) { $('list-title').textContent = heading[0]; document.querySelector('.panel-heading p').textContent = heading[1]; }
   const list = $('node-list');
   list.replaceChildren();
   if (!nodes.length) {
@@ -331,10 +246,8 @@ function render() {
   if (filter === 'candidates') {
     const bar = document.createElement('div');
     bar.className = 'probe-bar';
-    bar.innerHTML = '<button id="probe-now" class="refresh probe-btn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="4"/></svg><span>一键测延迟</span></button><p class="probe-hint">手动触发一轮全 DC 实测，测速可用的节点会自动同步至「已测试」栏</p>';
+    bar.innerHTML = '<p class="probe-hint">服务端每 30 分钟自动在后台跑一轮全 DC 实测，测速可用的节点自动同步至「已测试」栏。当前进度可在下方状态行查看。</p>';
     list.append(bar);
-    $('probe-now').addEventListener('click', manualProbe);
-    updateProbeButton(data.probeProgress);
   }
   const failed = (data.sources || []).filter(source => !source.ok).map(source => source.name);
   const probedCount = data.nodes.filter(node => node.tgProbeOk === true || node.tgProbeOk === false).length;
